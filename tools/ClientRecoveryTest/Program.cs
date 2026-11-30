@@ -26,6 +26,8 @@ internal static class Program
                 throw new Exception("REFUSED: network namespace equals PID 1 namespace");
             Command("ip", "link set lo up");
             Console.WriteLine("ISOLATED_NETNS=" + own);
+            Case("IPv4 hostname selection and recovery from a failed start", HostnameStartup);
+            Case("manual disconnect, reconnect and failed-start backoff", UserConnection);
             Case("immediate and bounded connected Hello heartbeat", Heartbeats);
             Case("relay restart recovers without State admission", Restart);
             Case("expired session recovers without State admission", Timeout);
@@ -170,6 +172,54 @@ internal static class Program
         f.Client.SendAdminCommand(AdminOp.Kick, 999, "absent target");
         Await(() => f.Notice("Target not found"), "unchanged heartbeat revoked server authority");
         Check(f.Client.AdminAuthed, "unchanged heartbeat revoked cached authority");
+    }
+
+    private static void HostnameStartup()
+    {
+        using var f = new Fixture();
+        Check(VoiceClient.SelectRelayAddress(new[] { IPAddress.IPv6Loopback, IPAddress.Loopback })
+            .Equals(IPAddress.Loopback), "an AAAA record hid a usable A record");
+        Check(!f.Client.Start("::1", f.Port, Id) && !f.Client.Connected &&
+            f.Client.LastError.Contains("IPv4"), "IPv6-only start looked successful");
+        Check(f.Client.Start("localhost", f.Port, Id), "hostname did not open a socket");
+        Check(!f.Client.Connected && f.Client.LastError == "", "socket open is not a handshake");
+        f.Join();
+    }
+
+    private static void UserConnection()
+    {
+        var c = new ConnectionIntent();
+        c.ObserveMission(true);
+        Check(c.WantsRelay(true) && !c.WantsRelay(false), "auto-connect preference ignored");
+        c.Request(false);
+        c.ObserveMission(true);
+        Check(c.Paused && !c.WantsRelay(true), "disconnect lost during the same visit");
+        c.ObserveMission(false);
+        Check(c.Paused, "leaving reconnected in the menu");
+        c.ObserveMission(true);
+        Check(!c.Paused && c.WantsRelay(true), "new visit did not resume auto-connect");
+
+        float now = 10f;
+        foreach (float delay in new[] { 2f, 4f, 8f, 16f, 30f, 30f })
+        {
+            Check(c.MayTry(now), "retry did not become due");
+            c.Failed(now);
+            now += delay;
+            Check(!c.MayTry(now - .1f), "unbounded or premature retry");
+        }
+        c.Request(true);
+        Check(c.MayTry(now - 1f) && c.WantsRelay(false), "explicit reconnect still throttled");
+        c.Failed(now);
+        Check(c.RetryPending, "failed start did not expose a cancellable retry");
+        c.Request(false);
+        Check(!c.RetryPending && !c.WantsRelay(true), "cancel did not stop automatic retries");
+        c.Request(true);
+        c.Reject();
+        c.ObserveMission(false);
+        c.ObserveMission(true);
+        Check(c.Paused && !c.WantsRelay(true), "rejection lost without explicit reconnect");
+        c.Request(true);
+        Check(!c.Paused && c.WantsRelay(false), "explicit reconnect did not clear rejection");
     }
 
     private static void Restart()

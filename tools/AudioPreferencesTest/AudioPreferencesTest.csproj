@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../src/NORS.Common/*.cs" Link="Common/%(Filename)%(Extension)" />
+    <Compile Include="../../src/NORS.Plugin/Audio/VoiceCapture.cs;../../src/NORS.Plugin/Audio/RawVoiceCodec.cs;../../src/NORS.Plugin/Audio/PlayerVolumes.cs" Link="Audio/%(Filename)%(Extension)" />
+  </ItemGroup>
+</Project>

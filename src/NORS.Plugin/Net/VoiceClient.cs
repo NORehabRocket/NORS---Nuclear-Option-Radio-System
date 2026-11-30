@@ -41,7 +41,10 @@ namespace NORS.Plugin.Net
         private readonly object _sendLock = new object();
         private double _lastHello = double.NegativeInfinity;
 
-        public void Start(string host, int port, uint clientId)
+        internal static IPAddress SelectRelayAddress(IPAddress[] addresses) =>
+            Array.Find(addresses, a => a.AddressFamily == AddressFamily.InterNetwork);
+
+        public bool Start(string host, int port, uint clientId)
         {
             Stop();
             ClientId = clientId;
@@ -57,10 +60,11 @@ namespace NORS.Plugin.Net
             try
             {
                 if (!IPAddress.TryParse(host, out var addr))
+                    addr = SelectRelayAddress(Dns.GetHostAddresses(host));
+                if (addr == null || addr.AddressFamily != AddressFamily.InterNetwork)
                 {
-                    var resolved = Dns.GetHostAddresses(host);
-                    if (resolved.Length == 0) { LastError = "Cannot resolve host"; return; }
-                    addr = resolved[0];
+                    LastError = "The voice relay needs an IPv4 address for " + host;
+                    return false;
                 }
                 _server = new IPEndPoint(addr, port);
 
@@ -76,11 +80,13 @@ namespace NORS.Plugin.Net
                 _running = true;
                 _rxThread = new Thread(RxLoop) { IsBackground = true, Name = "NORS-rx" };
                 _rxThread.Start();
+                return true;
             }
             catch (Exception e)
             {
                 LastError = e.Message;
                 Stop();
+                return false;
             }
         }
 
