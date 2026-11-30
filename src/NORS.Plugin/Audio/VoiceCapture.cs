@@ -27,6 +27,7 @@ namespace NORS.Plugin.Audio
         private RawEncoderStream _enc;
         private AudioClip _micClip;
         private string _device;
+        private string _deviceSetting;
         private int _micRate;
         private int _clipSamples;
         private int _lastMicPos;
@@ -48,8 +49,33 @@ namespace NORS.Plugin.Audio
         /// </summary>
         public void SetActive(bool active)
         {
+            bool pressed = active && !_transmitting;
             _transmitting = active;
-            if (active && !Capturing) StartMic();
+            if (!active || (Capturing && !pressed)) return;
+
+            string setting = NorsConfig.MicDevice.Value;
+            if (!Capturing || setting != _deviceSetting)
+            {
+                string[] devices = Microphone.devices;
+                if (devices == null || devices.Length == 0)
+                {
+                    if (Capturing) StopMic();
+                    NorsPlugin.Log.LogWarning("NORS: no microphone device available.");
+                    return;
+                }
+                string device = ResolveDevice(setting, devices);
+                if (Capturing && device != _device) StopMic();
+                _deviceSetting = setting;
+                if (!Capturing)
+                {
+                    StartMic(device);
+                    return;
+                }
+            }
+
+            // A release and re-press need not have an idle Tick between them.
+            _accumCount = 0;
+            _lastMicPos = Microphone.GetPosition(_device);
         }
 
         /// <summary>Fully stop and release the mic (call when leaving the mission).</summary>
@@ -59,15 +85,9 @@ namespace NORS.Plugin.Audio
             if (Capturing) StopMic();
         }
 
-        private void StartMic()
+        private void StartMic(string device)
         {
-            if (!MicAvailable)
-            {
-                NorsPlugin.Log.LogWarning("NORS: no microphone device available.");
-                return;
-            }
-
-            _device = ResolveDevice();
+            _device = device;
             int request = NorsProtocol.SampleRate;
             try
             {
@@ -120,7 +140,7 @@ namespace NORS.Plugin.Audio
 
             // Mic stays open between transmissions; while not keyed, just discard incoming samples so
             // there's no backlog to flush (and no stale audio) when PTT is next pressed.
-            if (!_transmitting)
+            if (!_transmitting || _lastMicPos < 0)
             {
                 _lastMicPos = pos;
                 _accumCount = 0;
@@ -191,12 +211,10 @@ namespace NORS.Plugin.Audio
             }
         }
 
-        private string ResolveDevice()
+        private string ResolveDevice(string cfg, string[] devices)
         {
-            string cfg = NorsConfig.MicDevice.Value;
             if (string.IsNullOrEmpty(cfg)) return null; // default device
 
-            var devices = Microphone.devices;
             foreach (var d in devices)
                 if (d == cfg) return d;
 
@@ -213,10 +231,7 @@ namespace NORS.Plugin.Audio
 
             // Name what IS available — "not found, using default" alone gives nothing to act on.
             NorsPlugin.Log.LogWarning($"NORS: mic '{cfg}' not found, using the system default instead. " +
-                                      (devices.Length == 0
-                                          ? "Windows is reporting NO recording devices to the game at all — check " +
-                                            "Settings > Privacy & security > Microphone > 'Let desktop apps access your microphone'."
-                                          : "Available devices: " + string.Join(" | ", devices)));
+                                      "Available devices: " + string.Join(" | ", devices));
             return null;
         }
 

@@ -10,10 +10,30 @@ namespace NORS.Plugin.UI
     /// <summary>IMGUI radio panel: tune radios, pick the transmit radio, see who's talking and connection state.</summary>
     internal sealed class RadioPanel
     {
-        public bool Visible;
+        private const string PasscodeControl = "NORS.Passcode";
+        private const string AdminControl = "NORS.AdminPassword";
+        private bool _visible, _clearTextFocus;
+        private Rect _focusedFieldRect; // window-local, from the last repaint
+        public bool TextFieldFocused { get; private set; }
+        public bool Visible
+        {
+            get => _visible;
+            set
+            {
+                _visible = value;
+                if (!value) ClearTextFocus();
+            }
+        }
+
+        public void ClearTextFocus()
+        {
+            if (TextFieldFocused) _clearTextFocus = true;
+            TextFieldFocused = false;
+        }
 
         // Pushed in by the hub each frame.
         public bool SocketUp;
+        public bool RetryingRelay;
         public bool Connected;
         public bool InGame;
         public bool Transmitting;
@@ -100,6 +120,8 @@ namespace NORS.Plugin.UI
         public void Render()
         {
             if (!Visible) return;
+            if (Event.current.type == EventType.MouseDown && !_window.Contains(Event.current.mousePosition))
+                ClearTextFocus();
             // Draw() flips the global GUI.enabled to lock the panel while chat is open —
             // restore it no matter what, or a fault in here would grey out every other
             // mod's IMGUI too.
@@ -111,6 +133,14 @@ namespace NORS.Plugin.UI
 
         private void Draw(int id)
         {
+            // IMGUI buttons/background need not take keyboard focus on click.
+            if (Event.current.type == EventType.MouseDown && !_focusedFieldRect.Contains(Event.current.mousePosition))
+                ClearTextFocus();
+            if (_clearTextFocus)
+            {
+                GUI.FocusControl(null);
+                _clearTextFocus = false;
+            }
             if (_hdr == null) _hdr = new GUIStyle(GUI.skin.label) { fontStyle = FontStyle.Bold };
 
             // While the player is typing in the game's chat box the whole panel goes
@@ -127,6 +157,7 @@ namespace NORS.Plugin.UI
 
             // --- status ---
             string status =
+                RetryingRelay ? "<color=#ffd24a>Waiting to retry relay...</color>" :
                 !SocketUp ? "<color=#bbbbbb>Disconnected</color>" :
                 !Connected ? "<color=#ffd24a>Connecting…</color>" :
                 $"<color=#7CFC7C>Connected: {ServerName}</color>";
@@ -148,7 +179,7 @@ namespace NORS.Plugin.UI
             GUILayout.BeginHorizontal();
             GUILayout.Label($"{Callsign}  ·  {FactionName}");
             GUILayout.FlexibleSpace();
-            if (GUILayout.Button(SocketUp ? "Disconnect" : "Connect", GUILayout.Width(100)))
+            if (GUILayout.Button(RetryingRelay ? "Cancel retry" : SocketUp ? "Disconnect" : "Connect", GUILayout.Width(100)))
                 ToggleConnect?.Invoke();
             GUILayout.EndHorizontal();
 
@@ -271,7 +302,7 @@ namespace NORS.Plugin.UI
                     GUILayout.BeginHorizontal();
                     GUILayout.Label("▸ " + Talkers[i]);
                     GUILayout.FlexibleSpace();
-                    DrawVolumeControls(ResolveSteamId(raw), raw);
+                    DrawVolumeControls(0, raw); // The frame has only a callsign; the volume store resolves unique IDs.
                     GUILayout.EndHorizontal();
                 }
 
@@ -341,7 +372,9 @@ namespace NORS.Plugin.UI
             {
                 if (_adminPwField == null) _adminPwField = AdminPassword ?? "";
                 GUILayout.Label("Admin", GUILayout.Width(46));
+                GUI.SetNextControlName(AdminControl);
                 _adminPwField = GUILayout.PasswordField(_adminPwField, '*', GUILayout.Width(120));
+                RememberFocusedRect(AdminControl);
                 if (GUILayout.Button("Login", GUILayout.Width(60))) OnAdminLogin?.Invoke(_adminPwField);
             }
             GUILayout.EndHorizontal();
@@ -388,6 +421,16 @@ namespace NORS.Plugin.UI
 
             GUI.enabled = true;
             GUI.DragWindow(new Rect(0, 0, 10000, 20));
+            string focused = GUI.GetNameOfFocusedControl();
+            TextFieldFocused = !chatOpen && Application.isFocused &&
+                ((focused == PasscodeControl && _cryptoEditIndex >= 0) ||
+                 (focused == AdminControl && !P2PMode && !AdminAuthed));
+        }
+
+        private void RememberFocusedRect(string control)
+        {
+            if (Event.current.type == EventType.Repaint && GUI.GetNameOfFocusedControl() == control)
+                _focusedFieldRect = GUILayoutUtility.GetLastRect();
         }
 
         /// <summary>
@@ -460,21 +503,6 @@ namespace NORS.Plugin.UI
         /// which is the point: anyone can turn down a player who runs hot without kicking them.
         /// </summary>
         private void DrawPlayerVolume(RosterEntry p) => DrawVolumeControls(p.SteamId, p.Name);
-
-        /// <summary>
-        /// Best-effort callsign -> Steam id. Storing against the Steam id is what lets a setting
-        /// survive the player renaming themselves; when we cannot resolve one (relay rosters report
-        /// 0, and an overridden callsign matches no roster row) the store falls back to the name,
-        /// which still gates the audio correctly.
-        /// </summary>
-        private ulong ResolveSteamId(string callsign)
-        {
-            if (Roster == null || string.IsNullOrEmpty(callsign)) return 0;
-            for (int i = 0; i < Roster.Count; i++)
-                if (Roster[i].SteamId != 0 && string.Equals(Roster[i].Name, callsign, StringComparison.OrdinalIgnoreCase))
-                    return Roster[i].SteamId;
-            return 0;
-        }
 
         private void DrawVolumeControls(ulong steamId, string name)
         {
@@ -564,7 +592,9 @@ namespace NORS.Plugin.UI
         {
             GUILayout.BeginHorizontal();
             GUILayout.Label("Passcode", Theme.LabelDim, GUILayout.Width(60));
+            GUI.SetNextControlName(PasscodeControl);
             _cryptoField = GUILayout.TextField(_cryptoField ?? "", 32, GUILayout.MinWidth(90));
+            RememberFocusedRect(PasscodeControl);
             if (GUILayout.Button("SET", GUILayout.Width(44)))
             {
                 r.SetCrypto((_cryptoField ?? "").Trim());

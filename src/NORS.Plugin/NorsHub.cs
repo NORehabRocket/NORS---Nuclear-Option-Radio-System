@@ -32,6 +32,7 @@ namespace NORS.Plugin
         private PlayerVolumes _playerVols;
         private float _nextVolRosterSync;
         private readonly ModerationAuthority _moderation = new ModerationAuthority();
+        private ulong _moderationRoom;
         private int _appliedModRevision = -1;
         private bool _appliedAsModerator;
         private RadioPanel _ui;
@@ -43,7 +44,9 @@ namespace NORS.Plugin
         private uint _clientId;
         private bool _socketUp;          // relay socket up
         private bool _p2pStarted;        // P2P transport up
-        private bool _userWantsConnection;
+        private readonly ConnectionIntent _connection = new ConnectionIntent();
+        private bool RetryingRelay => !P2P && !_socketUp && _connection.RetryPending &&
+            _connection.WantsRelay(NorsConfig.AutoConnect.Value);
         private bool _warnedNoPeers;
         private bool _relayHostUnknown;
         private string _resolvedRelayHost = "";
@@ -77,13 +80,16 @@ namespace NORS.Plugin
             if (_clientId == 0) _clientId = 1;
 
             _capture.OnFrame = OnEncodedFrame;
-            _userWantsConnection = NorsConfig.AutoConnect.Value;
             _hostBans = new HostBanStore(Path.Combine(Paths.ConfigPath, "nors-host-bans.txt"));
             _playerVols = new PlayerVolumes(Path.Combine(Paths.ConfigPath, "nors-player-volumes.txt"));
 
             _ui = new RadioPanel(_radios)
             {
-                ToggleConnect = () => _userWantsConnection = !_userWantsConnection,
+                ToggleConnect = () =>
+                {
+                    _connection.Request(!(_socketUp || _p2pStarted || RetryingRelay));
+                    _auto.Reset();
+                },
                 OnVoteKick = id => _client.SendVoteKick(id),
                 OnAdminLogin = pw => _client.SendAdminAuth(pw),
                 OnAdminKick = id => _client.SendAdminCommand(AdminOp.Kick, id, ""),
@@ -93,7 +99,7 @@ namespace NORS.Plugin
                 OnHostUnban = sid => { if (_hostBans.Remove(sid)) { _appliedModRevision = -1; BroadcastBansNow(); } },
                 IsBanned = sid => _hostBans.Contains(sid),
                 GetPlayerVolume = (sid, name) => _playerVols.GetFor(sid, name),
-                SetPlayerVolume = (sid, name, g) => _playerVols.Set(sid, name, g),
+                SetPlayerVolume = (sid, name, g) => _playerVols.SetFromPanel(sid, name, g, _local.SessionRoster, _ui.Roster),
                 MyClientId = _clientId,
             };
             NorsApi.Hub = this;
@@ -149,12 +155,17 @@ namespace NORS.Plugin
 
         /// <summary>
         /// PTT from the key OR an external caller (NorsApi, e.g. the DarkSkies ATC web panel).
-        /// The chat-open gate (PR #1) applies to the KEYBOARD only — the browser PTT button
+        /// Text focus applies to the KEYBOARD only — the browser PTT button
         /// isn't part of the keyboard-vs-chatbox conflict, so it keeps working while typing.
         /// </summary>
-        private static bool PttHeld =>
-            (Keys.Held(NorsConfig.PttKey.Value) && !GameInput.ChatOpen)
+        private bool PttHeld =>
+            (!GameInput.RadioKeysBlocked(_ui) && Keys.Held(NorsConfig.PttKey.Value))
             || NorsApi.ExternalPttHeld;
+
+        private void OnApplicationFocus(bool focused)
+        {
+            if (!focused) _ui?.ClearTextFocus();
+        }
 
         // ---- NorsApi backing (kept internal; the public surface is NorsApi) ----
 
@@ -222,6 +233,7 @@ namespace NORS.Plugin
         {
             if (!NorsConfig.MasterEnabled.Value)
             {
+                _ui?.ClearTextFocus();
                 if (_socketUp) Disconnect();
                 return;
             }
@@ -253,7 +265,7 @@ namespace NORS.Plugin
 
         private void HandleInput()
         {
-            if (GameInput.ChatOpen)
+            if (GameInput.RadioKeysBlocked(_ui))
                 return;
             if (Keys.Pressed(NorsConfig.PanelKey.Value)) _ui.Visible = !_ui.Visible;
             if (Keys.Pressed(NorsConfig.CycleTxRadioKey.Value)) _radios.CycleTx();
@@ -265,6 +277,24 @@ namespace NORS.Plugin
 
         private void ManageTransport()
         {
+            // Moderation follows the game room, even when its voice transport is paused or replaced.
+            if (_moderationRoom != _local.RoomId)
+            {
+                _moderationRoom = _local.RoomId;
+                _moderation.ClearReceived();
+            }
+            _connection.ObserveMission(_local.InGame);
+            if (_socketUp && _client.Kicked)
+            {
+                NorsPlugin.Log.LogWarning($"NORS removed by server: {_client.KickReason}");
+                _connection.Reject();
+            }
+            if (_connection.Paused)
+            {
+                if (_socketUp) Disconnect();
+                if (_p2pStarted) StopP2P();
+                return;
+            }
             TickAutoTransport();
             if (P2P) ManageP2P();
             else ManageRelay();
@@ -336,6 +366,7 @@ namespace NORS.Plugin
         private void StartP2P()
         {
             _p2p.Start();
+            _appliedModRevision = -1; // Stop clears the transport's ignore set; restore it before receiving.
             _p2pStarted = true;
             _lastBanBroadcast = 0f;
             NorsPlugin.Log.LogInfo(_p2p.Ready
@@ -349,7 +380,6 @@ namespace NORS.Plugin
             _p2pStarted = false;
             _playback.Clear();
             _capture.SetActive(false);
-            _moderation.ClearReceived();   // authorities are per-session
         }
 
         /// <summary>
@@ -381,25 +411,12 @@ namespace NORS.Plugin
         {
             if (_p2pStarted) StopP2P();   // switched away from P2P
 
-            // The server kicked/banned/rejected us: stop auto-reconnecting and stay out until the
-            // player manually reconnects from the panel.
-            if (_socketUp && _client.Kicked)
-            {
-                NorsPlugin.Log.LogWarning($"NORS removed by server: {_client.KickReason}");
-                _userWantsConnection = false;
-                Disconnect();
-                return;
-            }
-
-            if (NorsConfig.AutoConnect.Value && _local.InGame && !_client.Kicked)
-                _userWantsConnection = true;
-
-            if (_userWantsConnection && !_socketUp) Connect();
-            else if (!_userWantsConnection && _socketUp) Disconnect();
+            float now = Time.unscaledTime;
+            bool wanted = _connection.WantsRelay(NorsConfig.AutoConnect.Value);
+            if (wanted && !_socketUp && _connection.MayTry(now)) Connect();
+            else if (!wanted && _socketUp) Disconnect();
 
             if (!_socketUp) { _capture.SetActive(false); return; }
-
-            float now = Time.unscaledTime;
 
             // Refresh Hello after relay restarts/timeouts without admitting sessions through State.
             _client.MaintainSession(now, _local.SteamId, _local.RoomId, _local.IsHost, _local.FactionId, _local.Callsign);
@@ -470,8 +487,14 @@ namespace NORS.Plugin
             _resolvedRelayHost = host;
 
             int port = ResolveRelayPort();
-            _client.Start(host, port, _clientId);
-            _socketUp = true;
+            _socketUp = _client.Start(host, port, _clientId);
+            if (!_socketUp)
+            {
+                _connection.Failed(Time.unscaledTime);
+                NorsPlugin.Log.LogWarning($"NORS could not start voice relay connection: {_client.LastError}");
+                return;
+            }
+            _connection.ResetRetry();
             NorsPlugin.Log.LogInfo($"NORS connecting to {host}:{port}" +
                                    (host == _local.ServerAddress ? " (this game server)" : "") + "...");
         }
@@ -592,7 +615,7 @@ namespace NORS.Plugin
         {
             if (v.ClientId == _clientId) return;
 
-            Radio r = _radios.FindReceiver(v.TxFreqKHz);
+            Radio r = _radios.FindReceiver(v.TxFreqKHz, v.Mod, v.CryptoKeyId);
             if (r == null) return;
 
             if (v.CryptoKeyId == 1 && !FactionAllows(v))
@@ -693,6 +716,7 @@ namespace NORS.Plugin
             _playback.GetActiveCallsigns(_talkerCallsigns);
             bool p2p = P2P;
             _ui.P2PMode = p2p;
+            _ui.RetryingRelay = RetryingRelay;
             _ui.MicLevel = _capture.LastLevel;
             _ui.Transmitting = _capture.Transmitting;
             _ui.InGame = _local.InGame;
@@ -729,9 +753,9 @@ namespace NORS.Plugin
             }
 
             _ui.AutoMode = NorsConfig.Transport.Value == VoiceTransport.Auto;
-            _ui.AutoStatus = _ui.AutoMode ? _auto.Describe(ResolveRelayPort()) : "";
-            _ui.AutoProbing = _auto.Phase == AutoPhase.ProbingRelay;
-            _ui.AutoStuck = _auto.Phase == AutoPhase.Stuck;
+            _ui.AutoStatus = _ui.AutoMode && !_connection.Paused ? _auto.Describe(ResolveRelayPort()) : "";
+            _ui.AutoProbing = !_connection.Paused && _auto.Phase == AutoPhase.ProbingRelay;
+            _ui.AutoStuck = !_connection.Paused && _auto.Phase == AutoPhase.Stuck;
             _ui.MyStableFactionId = _local.StableFactionId;
             _ui.UdpTransport = _local.UdpTransport;
             _ui.PeerCount = _local.Peers.Count;
@@ -746,7 +770,7 @@ namespace NORS.Plugin
                 _ui.LastError = _p2p.Ready ? "" : _p2p.LastError;
                 _ui.Roster = _local.InGame ? _local.SessionRoster : EmptyRoster;
                 _ui.AdminAuthed = false;
-                _ui.P2PNoPeers = _local.InGame && _local.PeersUnavailable && !_ui.AutoProbing;
+                _ui.P2PNoPeers = !_connection.Paused && _local.InGame && _local.PeersUnavailable && !_ui.AutoProbing;
                 _ui.P2POtherPlayers = _local.OtherPlayerCount;
                 _ui.P2PUdpServer = _local.UdpTransport;
             }
@@ -760,6 +784,7 @@ namespace NORS.Plugin
                 _ui.AdminAuthed = _client.AdminAuthed;
                 _ui.AdminPassword = NorsConfig.AdminPassword.Value;
             }
+            if (_connection.Paused) _ui.LastError = _connection.Rejected ? _client.KickReason : "";
 
             // Reconcile saved volumes against who is actually here, so a player who changed their
             // Steam name keeps the level you set for them. The game roster is the one that carries
@@ -767,8 +792,7 @@ namespace NORS.Plugin
             if (Time.unscaledTime >= _nextVolRosterSync)
             {
                 _nextVolRosterSync = Time.unscaledTime + 5f;
-                var idRoster = _local.SessionRoster.Count > 0 ? _local.SessionRoster : _ui.Roster;
-                _playerVols.SyncRoster(idRoster);
+                _playerVols.SyncRoster(_local.SessionRoster, _ui.Roster);
             }
         }
 
@@ -794,7 +818,7 @@ namespace NORS.Plugin
 
         private void UpdateMfd()
         {
-            if (!GameInput.ChatOpen && Keys.Pressed(NorsConfig.MfdToggleKey.Value)) _mfdVisible = !_mfdVisible;
+            if (!GameInput.RadioKeysBlocked(_ui) && Keys.Pressed(NorsConfig.MfdToggleKey.Value)) _mfdVisible = !_mfdVisible;
 
             // Force a clean rebind whenever the aircraft changes (or we leave one), so a readout can't
             // linger on a swapped-out cockpit/HUD.

@@ -9,5 +9,6 @@
     <ProjectReference Include="../../src/NORS.Common/NORS.Common.csproj" />
     <ProjectReference Include="../../src/NORS.Server.Core/NORS.Server.Core.csproj" />
     <Compile Include="../../src/NORS.Plugin/Net/VoiceClient.cs" Link="VoiceClient.cs" />
+    <Compile Include="../../src/NORS.Plugin/Net/ConnectionIntent.cs" Link="ConnectionIntent.cs" />
   </ItemGroup>
 </Project>

@@ -47,11 +47,20 @@ namespace NORS.Plugin.Audio
         private readonly Dictionary<ulong, Entry> _byId = new Dictionary<ulong, Entry>();
         private readonly Dictionary<string, Entry> _byName =
             new Dictionary<string, Entry>(StringComparer.OrdinalIgnoreCase);
+        // One current participant per callsign, or null when multiple participants share it.
+        private readonly Dictionary<string, RosterEntry?> _rosterNames =
+            new Dictionary<string, RosterEntry?>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, RosterEntry?> _displayNames =
+            new Dictionary<string, RosterEntry?>(StringComparer.OrdinalIgnoreCase);
+        // Zero means ambiguous, whether from the roster or conflicting saved IDs.
+        private readonly Dictionary<string, ulong> _knownIds =
+            new Dictionary<string, ulong>(StringComparer.OrdinalIgnoreCase);
 
         public PlayerVolumes(string path)
         {
             _path = path;
             Load();
+            RebuildNames();
         }
 
         public int Count => _byId.Count + _byName.Count;
@@ -68,7 +77,8 @@ namespace NORS.Plugin.Audio
 
         public float GetFor(ulong steamId, string name)
         {
-            if (steamId != 0 && _byId.TryGetValue(steamId, out var e)) return e.Gain;
+            if (steamId == 0) return Get(name);
+            if (_byId.TryGetValue(steamId, out var e)) return e.Gain;
             if (!string.IsNullOrEmpty(name) && _byName.TryGetValue(name, out var n)) return n.Gain;
             return 1f;
         }
@@ -84,12 +94,12 @@ namespace NORS.Plugin.Audio
             gain = Clamp(gain);
 
             bool isDefault = Math.Abs(gain - 1f) < 0.001f;
+            if (steamId == 0) _knownIds.TryGetValue(name, out steamId);
 
             if (isDefault)
             {
                 if (steamId != 0) _byId.Remove(steamId);
                 if (!string.IsNullOrEmpty(name)) _byName.Remove(name);
-                if (!string.IsNullOrEmpty(name)) _live.Remove(name);
             }
             else
             {
@@ -105,9 +115,9 @@ namespace NORS.Plugin.Audio
                 {
                     _byName[name] = e;
                 }
-                if (!string.IsNullOrEmpty(name)) _live[name] = gain;
             }
 
+            RebuildNames();
             Save();
         }
 
@@ -116,28 +126,84 @@ namespace NORS.Plugin.Audio
         /// can call it on a timer. Picks up renames, and fills in the callsign lookup for players
         /// whose setting was loaded from disk before we knew what they were called.
         /// </summary>
-        public void SyncRoster(List<RosterEntry> roster)
+        public void SyncRoster(List<RosterEntry> roster, List<RosterEntry> displayed = null)
         {
-            if (roster == null || roster.Count == 0) return;
-
+            if (roster == null || roster.Count == 0) roster = displayed;
+            _rosterNames.Clear();
             bool dirty = false;
-            for (int i = 0; i < roster.Count; i++)
+            for (int i = 0; roster != null && i < roster.Count; i++)
             {
                 var p = roster[i];
-                if (p.SteamId == 0 || string.IsNullOrEmpty(p.Name)) continue;
+                if (string.IsNullOrEmpty(p.Name)) continue;
+                IndexParticipant(_rosterNames, p);
+
+                if (p.SteamId == 0) continue;
                 if (!_byId.TryGetValue(p.SteamId, out var e)) continue;
 
                 if (!string.Equals(e.Name, p.Name, StringComparison.Ordinal))
                 {
                     // Renamed (or first time we have seen a name for this id).
-                    if (!string.IsNullOrEmpty(e.Name)) _live.Remove(e.Name);
                     e.Name = p.Name;
                     dirty = true;
                 }
-                if (!_live.ContainsKey(p.Name)) _live[p.Name] = e.Gain;
             }
 
+            // The relay displays callsigns, which need not be Steam roster names.
+            // Count each list separately so seeing the same pilot in both isn't a collision.
+            if (displayed != null && displayed != roster)
+            {
+                _displayNames.Clear();
+                foreach (var p in displayed)
+                    if (!string.IsNullOrEmpty(p.Name)) IndexParticipant(_displayNames, p);
+                foreach (var pair in _displayNames)
+                    if (!pair.Value.HasValue) _rosterNames[pair.Key] = null;
+            }
+            RebuildNames();
             if (dirty) Save();
+        }
+
+        public void SetFromPanel(ulong id, string name, float gain,
+            List<RosterEntry> gameRoster, List<RosterEntry> displayed)
+        {
+            // A new row may be clickable before the next periodic refresh.
+            if (id == 0) SyncRoster(gameRoster, displayed);
+            Set(id, name, gain);
+        }
+
+        private static void IndexParticipant(Dictionary<string, RosterEntry?> names, RosterEntry p)
+        {
+            if (!names.TryGetValue(p.Name, out var first)) names[p.Name] = p;
+            else if (first.HasValue && !SameParticipant(first.Value, p)) names[p.Name] = null;
+        }
+
+        private static bool SameParticipant(RosterEntry a, RosterEntry b)
+        {
+            if (a.SteamId != 0 || b.SteamId != 0) return a.SteamId == b.SteamId;
+            return a.ClientId != 0 && a.ClientId == b.ClientId;
+        }
+
+        private void IndexName(string name, ulong id)
+        {
+            if (id == 0 || string.IsNullOrEmpty(name)) return;
+            if (_knownIds.TryGetValue(name, out ulong previous) && previous != id)
+                id = 0;
+            _knownIds[name] = id;
+        }
+
+        private void RebuildNames()
+        {
+            _knownIds.Clear();
+            _live.Clear();
+            foreach (var pair in _rosterNames)
+            {
+                if (pair.Value.HasValue) IndexName(pair.Key, pair.Value.Value.SteamId);
+                else _knownIds[pair.Key] = 0;
+            }
+            foreach (var e in _byId.Values) IndexName(e.Name, e.SteamId);
+            foreach (var e in _byName.Values) _live[e.Name] = e.Gain;
+            foreach (var pair in _knownIds)
+                if (pair.Value != 0 && _byId.TryGetValue(pair.Value, out var e))
+                    _live[pair.Key] = e.Gain;
         }
 
         private static float Clamp(float g)
@@ -169,9 +235,6 @@ namespace NORS.Plugin.Audio
 
                     if (id != 0) _byId[id] = e;
                     else if (!string.IsNullOrEmpty(name)) _byName[name] = e;
-                    else continue;
-
-                    if (!string.IsNullOrEmpty(name)) _live[name] = e.Gain;
                 }
             }
             catch (Exception e)

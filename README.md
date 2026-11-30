@@ -185,7 +185,9 @@ plus per-radio volume, and pick the **TX** radio. The panel also shows connectio
 mic level, and who you're currently receiving (with signal % and distance).
 
 Config lives in `BepInEx/config/com.dsr.nors.cfg` (editable in-game with ConfigurationManager).
-Set `ServerHost`/`ServerPort` there. `AutoConnect` joins the relay when you spawn into a mission.
+Set `ServerHost`/`ServerPort` there. The relay uses IPv4, so a hostname must have an A record.
+`AutoConnect` joins the relay when you spawn into a mission. Use **Disconnect** to stay off voice
+for this visit, or **Connect** to rejoin before the next mission.
 
 ---
 

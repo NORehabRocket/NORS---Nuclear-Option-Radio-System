@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/NORS.Common/NORS.Common.csproj" />
+    <Compile Include="../../src/NORS.Plugin/Radio/RadioSet.cs" Link="RadioSet.cs" />
+    <Compile Include="../../src/NORS.Plugin/GameInput.cs" Link="GameInput.cs" />
+  </ItemGroup>
+</Project>

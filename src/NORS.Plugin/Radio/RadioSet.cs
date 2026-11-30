@@ -106,16 +106,20 @@ namespace NORS.Plugin.Comms
             return n;
         }
 
-        /// <summary>Finds the monitoring radio tuned to <paramref name="freqKHz"/> (or null).</summary>
-        public Radio FindReceiver(int freqKHz)
+        /// <summary>Prefer a compatible receiver; keep the first tuned radio for legacy mismatch handling.</summary>
+        public Radio FindReceiver(int freqKHz, Modulation mod, byte keyId)
         {
+            Radio first = null;
             for (int i = 0; i < Radios.Count; i++)
             {
                 var r = Radios[i];
-                if (r.Rx && r.Mod != Modulation.Disabled && r.FreqKHz == freqKHz)
+                if (!r.Rx || r.Mod == Modulation.Disabled || r.FreqKHz != freqKHz) continue;
+                if (first == null) first = r;
+                // Clear and faction-secure reception don't depend on the radio's transmit settings.
+                if (r.Mod == mod && (keyId < 2 || r.KeyId == keyId))
                     return r;
             }
-            return null;
+            return first;
         }
     }
 }

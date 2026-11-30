@@ -11,6 +11,9 @@ namespace NORS.Plugin
     /// </summary>
     internal static class GameInput
     {
+        // The panel itself stays interactive while its text field owns the keyboard.
+        public static bool RadioKeysBlocked(UI.RadioPanel panel) => panel?.TextFieldFocused == true || ChatOpen;
+
         public static bool ChatOpen
         {
             get
