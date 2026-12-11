@@ -1,3 +1,4 @@
+using System.Linq;
 using System;
 using System.Collections.Generic;
 using UnityEngine;
@@ -71,7 +72,10 @@ namespace NORS.Plugin.Game
                 if (ground)
                 {
                     // Airbase (ATC tower) relays — airbases aren't units, so enumerate them directly.
-                    var bases = UnityEngine.Object.FindObjectsOfType<Airbase>();
+                    var bases = (MissionManager.IsRunning
+                ? FactionRegistry.airbaseLookup.Values.Distinct().Where(u => u != null && u.gameObject.activeInHierarchy &&
+                    (u.hideFlags & HideFlags.DontSave) == 0).OrderBy(u => u.GetInstanceID()).ToArray()
+                : UnityEngine.Object.FindObjectsOfType<Airbase>());
                     for (int i = 0; i < bases.Length; i++)
                     {
                         var ab = bases[i];
